@@ -1003,3 +1003,34 @@ test("an earlier isolation never authorizes a changed outcome on the same applic
     await f.close();
   }
 });
+
+test("corrupt historical updatedAt cannot crash quota or free the slot", () => {
+  const store = new Store(":memory:");
+  try {
+    const application = {
+      id: randomUUID(),
+      jobId: "job-corrupt",
+      batchId: "batch",
+      status: "needs-review",
+      actions: [
+        {
+          id: randomUUID(),
+          kind: "native-greeting",
+          index: 0,
+          text: null,
+          state: "unknown",
+          evidence: "send-unconfirmed",
+          updatedAt: "not-a-date",
+        },
+      ],
+    } as Application;
+    store.insertApplication(application);
+    // Attributed conservatively to the queried day, never crashes.
+    assert.equal(store.dailyQuota(new Date(), 1).occupied, 1);
+    assert.equal(store.dailyQuota(new Date(), 1).remaining, 0);
+    // Nested transactions join the outer one instead of failing.
+    store.transaction(() => store.transaction(() => store.dailyQuota()));
+  } finally {
+    store.close();
+  }
+});

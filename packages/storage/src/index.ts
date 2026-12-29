@@ -29,6 +29,7 @@ export const shanghaiDate = (date = new Date()) =>
 
 export class Store {
   db: DatabaseSync;
+  private transactionDepth = 0;
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
@@ -43,14 +44,19 @@ export class Store {
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, lease_token TEXT, lease_until TEXT, result TEXT, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);`);
     this.db.exec(
-      "CREATE TABLE IF NOT EXISTS contact_quota(action_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, day TEXT NOT NULL)",
+      `CREATE TABLE IF NOT EXISTS contact_quota(action_id TEXT PRIMARY KEY, app_id TEXT NOT NULL, day TEXT NOT NULL);
+       CREATE INDEX IF NOT EXISTS idx_contact_quota_day ON contact_quota(day)`,
     );
   }
   close() {
     this.db.close();
   }
   transaction<T>(fn: () => T): T {
+    // Reentrant: nested calls join the outer transaction instead of
+    // issuing a second BEGIN, which SQLite would reject.
+    if (this.transactionDepth > 0) return fn();
     this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth++;
     try {
       const result = fn();
       this.db.exec("COMMIT");
@@ -58,6 +64,8 @@ export class Store {
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
+    } finally {
+      this.transactionDepth--;
     }
   }
   get<T>(key: string, fallback: T): T {
@@ -191,12 +199,18 @@ export class Store {
         if (
           action.kind === "native-greeting" &&
           !["pending", "skipped"].includes(action.state)
-        )
+        ) {
+          const updated = new Date(action.updatedAt);
           insert.run(
             action.id,
             application.id,
-            shanghaiDate(new Date(action.updatedAt)),
+            // A corrupt timestamp must not crash quota checks or free
+            // the slot: attribute it to today, the conservative day.
+            Number.isFinite(updated.getTime())
+              ? shanghaiDate(updated)
+              : shanghaiDate(date),
           );
+        }
       }
     }
     const day = shanghaiDate(date);
@@ -233,17 +247,22 @@ export class Store {
   }
   reserveContact(application: Application, action: ApplicationAction) {
     if (action.kind !== "native-greeting") return;
-    if (
+    // Check-and-insert under BEGIN IMMEDIATE so two processes cannot
+    // both pass the remaining check for the last slot. Reentrant
+    // transaction() makes this safe inside an outer transaction too.
+    this.transaction(() => {
+      if (
+        this.db
+          .prepare("SELECT action_id FROM contact_quota WHERE action_id=?")
+          .get(action.id)
+      )
+        return;
+      const quota = this.dailyQuota();
+      if (quota.remaining <= 0) throw new Error("daily-limit");
       this.db
-        .prepare("SELECT action_id FROM contact_quota WHERE action_id=?")
-        .get(action.id)
-    )
-      return;
-    const quota = this.dailyQuota();
-    if (quota.remaining <= 0) throw new Error("daily-limit");
-    this.db
-      .prepare("INSERT INTO contact_quota VALUES(?,?,?)")
-      .run(action.id, application.id, quota.date);
+        .prepare("INSERT INTO contact_quota VALUES(?,?,?)")
+        .run(action.id, application.id, quota.date);
+    });
   }
   enqueue(kind: Task["kind"], payload: unknown) {
     const id = randomUUID();
