@@ -333,3 +333,85 @@ test("本地工作台鉴权、简历/模型/话术/岗位/评分/预览完整流
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("保存的模型密钥不会被带到新的 baseUrl 或 kind", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "job-assistant-key-test-"));
+  const store = new Store(join(dir, "test.sqlite"));
+  const app = await createApp({
+    store,
+    password: "test-password",
+    key: "test-key",
+    internalToken: "test-internal",
+    dataDir: dir,
+    attachmentsDir: join(dir, "attachments"),
+  });
+  try {
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/login",
+      payload: { password: "test-password" },
+    });
+    const cookie = String(login.headers["set-cookie"]).split(";")[0];
+    const put = async (url: string, payload: unknown) => {
+      const res = await app.inject({
+        method: "PUT",
+        url,
+        headers: { cookie },
+        payload: payload as string,
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      return res.json();
+    };
+    const provider = {
+      id: "p1",
+      name: "模型",
+      kind: "openai-compatible",
+      baseUrl: "https://first.example/v1",
+      model: "m",
+      protocol: "chat-completions",
+      enabled: true,
+      priority: 0,
+      timeoutMs: 1000,
+    };
+    // Save with a key, then re-save blank: same endpoint keeps it.
+    let saved = await put("/api/providers", [{ ...provider, apiKey: "saved-key" }]);
+    assert.equal(saved[0].hasKey, true);
+    saved = await put("/api/providers", [provider]);
+    assert.equal(saved[0].hasKey, true);
+    // Changing the endpoint with a blank key must drop the saved key,
+    // not send the old provider's key to the new host.
+    saved = await put("/api/providers", [
+      { ...provider, baseUrl: "https://second.example/v1" },
+    ]);
+    assert.equal(saved[0].hasKey, false);
+    // Same for a kind change.
+    saved = await put("/api/providers", [{ ...provider, apiKey: "saved-key" }]);
+    assert.equal(saved[0].hasKey, true);
+    saved = await put("/api/providers", [{ ...provider, kind: "codex" }]);
+    assert.equal(saved[0].hasKey, false);
+    // Embedding follows the same rule.
+    let embedding = await put("/api/embedding", {
+      enabled: true,
+      baseUrl: "https://embed.example/v1",
+      model: "e",
+      apiKey: "embed-key",
+    });
+    assert.equal(embedding.hasKey, true);
+    embedding = await put("/api/embedding", {
+      enabled: true,
+      baseUrl: "https://embed.example/v1",
+      model: "e",
+    });
+    assert.equal(embedding.hasKey, true);
+    embedding = await put("/api/embedding", {
+      enabled: true,
+      baseUrl: "https://other.example/v1",
+      model: "e",
+    });
+    assert.equal(embedding.hasKey, false);
+  } finally {
+    await app.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

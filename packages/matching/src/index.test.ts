@@ -193,3 +193,46 @@ test("malformed scoring output falls back to next model", async () => {
   assert.equal(seen.length, 2);
 });
 
+
+test("required ASCII skills need letter boundaries, not substrings", () => {
+  const policy = { ...DEFAULT_POLICY, requiredSkills: ["Java", "Go", "AI"] };
+  const gate = (description: string, skills: string[] = []) =>
+    evaluateGates({ ...job, description, skills }, resume, policy).find(
+      (g) => g.field === "requiredSkills",
+    );
+  // Substring lookalikes must not satisfy the gate.
+  assert.equal(gate("JavaScript and Google training platform")?.status, "fail");
+  assert.equal(gate("said the domain expert")?.status, "fail");
+  // Real mentions, version suffixes and CJK adjacency still pass.
+  assert.equal(gate("Java17 services, Go语言, AI开发")?.status, "pass");
+  assert.equal(
+    gate("Experience with Java and Go, building AI services")?.status,
+    "pass",
+  );
+  assert.equal(gate("负责后端开发", ["Java", "Go", "AI"])?.status, "pass");
+  // CJK required skills keep substring matching.
+  const cjk = { ...DEFAULT_POLICY, requiredSkills: ["大模型"] };
+  assert.equal(
+    evaluateGates({ ...job, description: "大模型应用开发", skills: [] }, resume, cjk).find(
+      (g) => g.field === "requiredSkills",
+    )?.status,
+    "pass",
+  );
+});
+
+test("fenced JSON scoring output is accepted without fallback", async () => {
+  const result = await assessJob(job, resume, DEFAULT_POLICY, [provider("only", 1)], {
+    fetch: async () =>
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: "```json\n" + JSON.stringify({ dimensions }) + "\n```",
+            },
+          },
+        ],
+      }),
+  });
+  assert.equal(result.decision, "eligible");
+  assert.equal(result.provider, "only");
+});

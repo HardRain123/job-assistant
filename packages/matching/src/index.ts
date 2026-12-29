@@ -24,6 +24,38 @@ const norm = (value: string) =>
 const includesAny = (value: string, entries: string[]) =>
   entries.some((entry) => norm(entry) && norm(value).includes(norm(entry)));
 
+// ASCII skill names need token boundaries: plain substring matching lets
+// "Java" pass on "JavaScript", "Go" on "Google" and "AI" on "training".
+// A token counts when it equals the skill or continues with a digit or
+// symbol ("Java17", "Node.js" for "Node"), not with a letter. CJK names
+// keep substring matching, since they have no word boundaries to anchor on.
+const skillPresent = (segments: string[], skill: string) => {
+  const needle = norm(skill);
+  if (!needle) return false;
+  if (/[^\x00-\x7f]/.test(needle))
+    return segments.some((segment) => norm(segment).includes(needle));
+  const words = skill.trim().toLocaleLowerCase().split(/\s+/);
+  const tokens = segments.flatMap(
+    (segment) =>
+      segment
+        .toLocaleLowerCase()
+        .match(/[a-z0-9][a-z0-9+#.]*/g)
+        ?.map((token) => token.replace(/\.+$/, "")) ?? [],
+  );
+  if (words.length > 1)
+    return (
+      tokens.includes(words.join("")) ||
+      tokens.some(
+        (_, i) => tokens.slice(i, i + words.length).join(" ") === words.join(" "),
+      )
+    );
+  return tokens.some(
+    (token) =>
+      token === needle ||
+      (token.startsWith(needle) && /[0-9.+#]/.test(token[needle.length] ?? "")),
+  );
+};
+
 // A software company can recruit for an explicitly named insurance assignment.
 // Benefits and optional past experience do not establish that assignment.
 function excludedInsuranceAssignment(job: Job, policy: MatchPolicy) {
@@ -133,9 +165,8 @@ export function evaluateGates(
       reason: "岗位技能信息缺失",
     });
   else {
-    const listed = `${job.skills.join(" ")} ${job.description}`;
     const missing = policy.requiredSkills.filter(
-      (skill) => !norm(listed).includes(norm(skill)),
+      (skill) => !skillPresent([...job.skills, job.description], skill),
     );
     gates.push({
       field: "requiredSkills",
@@ -179,7 +210,11 @@ function parseScores(
 ): Record<Dimension, { score: number; evidence: string }> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    // Some gateways wrap JSON in a markdown fence despite instructions;
+    // accepting it avoids a paid fallback call to the next provider.
+    parsed = JSON.parse(
+      text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, ""),
+    );
   } catch {
     throw new Error("模型未返回 JSON 评分");
   }

@@ -469,21 +469,38 @@ export async function createApp(o: AppOptions) {
     if (new Set(next.map((p) => p.id)).size !== next.length)
       throw new Error("模型 ID 不可重复");
     const old = getProviders();
-    const merged = next.map((p) => ({
-      ...p,
-      apiKey:
-        p.apiKey === undefined
-          ? old.find((x) => x.id === p.id)?.apiKey
-          : p.apiKey,
-    }));
+    // A blank key means "keep the saved one" only for the same endpoint.
+    // Carrying it across a baseUrl or kind change would send the old
+    // provider's key to a different host on the next call.
+    const sameEndpoint = (a: string, b: string) =>
+      a.replace(/\/$/, "") === b.replace(/\/$/, "");
+    const merged = next.map((p) => {
+      const previous = old.find((x) => x.id === p.id);
+      return {
+        ...p,
+        apiKey:
+          p.apiKey === undefined &&
+          previous &&
+          previous.kind === p.kind &&
+          sameEndpoint(previous.baseUrl, p.baseUrl)
+            ? previous.apiKey
+            : p.apiKey,
+      };
+    });
     o.store.set("providers", encrypt(merged, o.key));
     return merged.map(cleanProvider);
   });
   app.put("/api/embedding", (req) => {
     const b = embeddingSchema.parse(req.body);
+    const previous = getEmbedding();
     const next = {
       ...b,
-      apiKey: b.apiKey === undefined ? getEmbedding().apiKey : b.apiKey,
+      // Same rule as providers: never carry a saved key to a new endpoint.
+      apiKey:
+        b.apiKey === undefined &&
+        previous.baseUrl.replace(/\/$/, "") === b.baseUrl.replace(/\/$/, "")
+          ? previous.apiKey
+          : b.apiKey,
     };
     o.store.set("embedding", encrypt(next, o.key));
     return { ...next, apiKey: undefined, hasKey: !!next.apiKey };
