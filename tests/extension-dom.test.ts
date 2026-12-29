@@ -402,3 +402,28 @@ test("猎头详情优先读取可见客户公司，保留匿名名称且不套�
   assert.equal(run(document).jobs.length, 0);
 });
 
+
+test("列表去重同时认岗位 ID 和规范化 URL，跟踪参数不产生重复岗位", () => {
+  const card = (href: string) => {
+    const link: any = node("AI 开发工程师", false, {
+      ".job-name, .job-title, h3": node("AI 开发工程师"),
+    });
+    link.href = href;
+    const wrapper: any = node("AI 开发工程师 测试公司 20-30K 上海", false, {
+      ".company-name": node("测试公司"),
+      ".job-area": node("上海"),
+      ".salary": node("20-30K"),
+    });
+    link.closest = () => wrapper;
+    link.parentElement = wrapper;
+    return link;
+  };
+  const links = [
+    card("https://www.zhipin.com/job_detail/abc123.html?ka=search"),
+    card("https://www.zhipin.com/job_detail/abc123.html?ka=recommend"),
+    card("https://www.zhipin.com/job_detail/xyz789.html"),
+  ];
+  const document = { querySelectorAll: () => links };
+  const result = run(document, "/web/geek/jobs");
+  assert.equal(result.jobs.length, 2, JSON.stringify(result));
+});

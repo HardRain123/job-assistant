@@ -74,19 +74,33 @@ export function extractJobs(options) {
     result.warnings.push("当前页面不是 BOSS 直聘，无法读取职位信息。");
     return result;
   }
-  const seen = new Set();
+  const seenIds = new Set();
+  const seenUrls = new Set();
+  const normalizedUrl = (value) => {
+    try {
+      const url = new URL(value);
+      return url.origin + url.pathname;
+    } catch {
+      return value;
+    }
+  };
   const add = (job) => {
-    const key = job.sourceJobId || job.url;
+    // Dedup on both identity keys: the same job can surface once with a
+    // parsed sourceJobId and once without (or with tracking query params),
+    // and a single-key check would let both copies through.
+    const urlKey = job.url ? normalizedUrl(job.url) : "";
     if (
       !job.title ||
       !job.company ||
       !job.description ||
       !job.url ||
-      seen.has(key) ||
+      (job.sourceJobId && seenIds.has(job.sourceJobId)) ||
+      seenUrls.has(urlKey) ||
       result.jobs.length >= MAX_JOBS
     )
       return;
-    seen.add(key);
+    if (job.sourceJobId) seenIds.add(job.sourceJobId);
+    seenUrls.add(urlKey);
     result.jobs.push(job);
   };
   const isDetail = /\/job_detail\/[^/?#]+\.html/i.test(location.pathname);
