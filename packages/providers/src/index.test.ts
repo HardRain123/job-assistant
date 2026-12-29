@@ -169,3 +169,77 @@ test("embedding order, dimensions and identity are validated", async () => {
     }),
   );
 });
+
+test("timeout while streaming the body is not masked as invalid JSON", async () => {
+  await assert.rejects(
+    chat([provider("slow", 1)], [{ role: "user", content: "hi" }], {
+      timeoutMs: 10,
+      fetch: async () =>
+        ({
+          ok: true,
+          status: 200,
+          text: () =>
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("aborted")), 50),
+            ),
+        }) as Response,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderChainError);
+      assert.equal(error.failures[0]?.code, "timeout");
+      return true;
+    },
+  );
+});
+
+test("HTTP 408 is classified as timeout, not configuration", async () => {
+  await assert.rejects(
+    chat([provider("a", 1)], [{ role: "user", content: "hi" }], {
+      fetch: async () => new Response("{}", { status: 408 }),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderChainError);
+      assert.equal(error.failures[0]?.code, "timeout");
+      return true;
+    },
+  );
+});
+
+test("a throwing onEvent observer cannot break or duplicate calls", async () => {
+  let calls = 0;
+  const result = await chat(
+    [provider("a", 1), provider("b", 2)],
+    [{ role: "user", content: "hi" }],
+    {
+      onEvent: () => {
+        throw new Error("observer bug");
+      },
+      fetch: async () => {
+        calls += 1;
+        return Response.json({ choices: [{ message: { content: "OK" } }] });
+      },
+    },
+  );
+  assert.equal(result.text, "OK");
+  assert.equal(calls, 1);
+});
+
+test("oversized call-level timeout fails fast without any request", async () => {
+  let calls = 0;
+  await assert.rejects(
+    chat([provider("a", 1)], [{ role: "user", content: "hi" }], {
+      timeoutMs: 2_147_483_648,
+      fetch: async () => {
+        calls += 1;
+        return Response.json({ choices: [{ message: { content: "OK" } }] });
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderChainError);
+      assert.equal(error.failures.length, 1);
+      assert.equal(error.failures[0]?.code, "configuration");
+      return true;
+    },
+  );
+  assert.equal(calls, 0);
+});

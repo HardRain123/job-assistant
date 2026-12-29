@@ -139,7 +139,9 @@ async function postJson(
           ? "authentication"
           : response.status === 429
             ? "rate_limit"
-            : response.status >= 500
+            : response.status === 408
+              ? "timeout"
+              : response.status >= 500
               ? "server"
               : "configuration";
       throw new ProviderError(
@@ -149,8 +151,12 @@ async function postJson(
         response.status,
       );
     }
+    // Read the body separately from parsing: a timeout/cancel/transport
+    // failure while streaming must keep its own classification instead of
+    // being masked as invalid JSON.
+    const raw = await response.text();
     try {
-      return await response.json();
+      return JSON.parse(raw) as unknown;
     } catch {
       throw new ProviderError(
         "invalid_response",
@@ -171,6 +177,19 @@ async function postJson(
   }
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647; // setTimeout overflows above this
+function validTimeout(timeout: number): boolean {
+  return Number.isFinite(timeout) && timeout > 0 && timeout <= MAX_TIMEOUT_MS;
+}
+function emit(options: RequestOptions, event: ProviderEvent): void {
+  try {
+    options.onEvent?.(event);
+  } catch {
+    // A broken observer must not break the provider chain or cause a
+    // duplicate paid call after a success.
+  }
+}
+
 function nonemptyText(value: unknown, id: string): string {
   if (typeof value !== "string" || !value.trim())
     throw new ProviderError("invalid_response", "Model returned no text", id);
@@ -187,6 +206,10 @@ export async function chat(
       "configuration",
       "Messages must contain nonempty text",
     );
+  if (options.timeoutMs !== undefined && !validTimeout(options.timeoutMs))
+    throw new ProviderChainError([
+      new ProviderError("configuration", "Timeout must be positive"),
+    ]);
   const ordered = providers
     .filter((p) => p.enabled)
     .sort((a, b) => a.priority - b.priority);
@@ -196,7 +219,7 @@ export async function chat(
     ]);
   const failures: ProviderError[] = [];
   for (const provider of ordered) {
-    options.onEvent?.({
+    emit(options, {
       type: "attempt",
       providerId: provider.id,
       model: provider.model,
@@ -209,7 +232,7 @@ export async function chat(
           provider.id,
         );
       const timeout = options.timeoutMs ?? provider.timeoutMs;
-      if (!Number.isFinite(timeout) || timeout <= 0)
+      if (!validTimeout(timeout))
         throw new ProviderError(
           "configuration",
           "Timeout must be positive",
@@ -230,7 +253,7 @@ export async function chat(
           (result as { text?: unknown })?.text,
           provider.id,
         );
-        options.onEvent?.({
+        emit(options, {
           type: "success",
           providerId: provider.id,
           model: provider.model,
@@ -271,7 +294,7 @@ export async function chat(
               .join(""),
           provider.id,
         );
-        options.onEvent?.({
+        emit(options, {
           type: "success",
           providerId: provider.id,
           model: provider.model,
@@ -298,7 +321,7 @@ export async function chat(
         value?.choices?.[0]?.message?.content,
         provider.id,
       );
-      options.onEvent?.({
+      emit(options, {
         type: "success",
         providerId: provider.id,
         model: provider.model,
@@ -319,7 +342,7 @@ export async function chat(
               provider.id,
             );
       failures.push(failure);
-      options.onEvent?.({
+      emit(options, {
         type: "failure",
         providerId: provider.id,
         model: provider.model,
@@ -354,6 +377,8 @@ export async function embed(
       "configuration",
       "Enabled embedding model and nonempty inputs are required",
     );
+  if (options.timeoutMs !== undefined && !validTimeout(options.timeoutMs))
+    throw new ProviderError("configuration", "Timeout must be positive");
   const url = endpoint(config.baseUrl, "/embeddings");
   const raw = (await postJson(
     url,
